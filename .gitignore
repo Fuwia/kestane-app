@@ -1,0 +1,6 @@
+/kestane-core
+/pkg/
+/src/
+*.pkg.tar.*
+*.gguf
+__pycache__/

@@ -1,0 +1,245 @@
+#!/usr/bin/python3
+import os, sys, json, hashlib, threading, subprocess, tempfile, urllib.request
+from pathlib import Path
+import gi
+gi.require_version('Gtk','3.0')
+from gi.repository import Gtk as G, Gdk, GdkPixbuf, GLib
+os.umask(0o077)
+root=Path(__file__).resolve().parent
+home=Path(os.getenv('XDG_DATA_HOME') or Path.home()/'.local/share')/'kestane'
+home.mkdir(exist_ok=True,parents=True)
+store=home/'sohbet.json'
+models={'Q8_0':(79473440,'3eef88598cbcde17a0e65dbdbcdcb3487a13d314e07126715890ed878dd957fc'),
+        'Q4_K_M':(51702624,'cdb91fc1c03057bbc1155a8aff6748e6a834d62034b35854ea7e77fb624756ac'),
+        'F16':(148733408,'4958ec9fcfd9c8c6865e1fd15fa2040692afdbeb222fff8dbbeee2412b52a459')}
+url='https://huggingface.co/Fuwia/kestane-74m-GGUF/resolve/fc111b3b1784077443b7cc05784c413246037762/'
+def fetch(name, progress):
+    size,digest=models[name]
+    path=home/f'Kestane-74M-V5-{name}.gguf'
+    if path.is_file():
+        with path.open('rb') as file:
+            if hashlib.file_digest(file,'sha256').hexdigest()==digest:
+                return path
+    tmp=None
+    try:
+        with urllib.request.urlopen(url+path.name,timeout=45) as src, tempfile.NamedTemporaryFile(dir=home,delete=False) as out:
+            tmp=Path(out.name)
+            sha=hashlib.sha256()
+            while part:=src.read(524288):
+                out.write(part)
+                sha.update(part)
+                if out.tell()>size: raise ValueError()
+                progress(out.tell()/size)
+        if sha.hexdigest()!=digest: raise ValueError()
+        tmp.replace(path)
+        return path
+    finally:
+        if tmp: tmp.unlink(missing_ok=True)
+
+def infer(path,history):
+    turns=history[-9:]
+    while turns:
+        prompt='<|system|>Reasoning effort: none<|end|>'
+        for i,msg in enumerate(turns):
+            prompt+=('<|user|>' if i%2==0 else '<|assistant|>')+msg.strip().replace('<|','‹|')+'<|end|>'
+        result=subprocess.run([root/'kestane-core',path],input=(prompt+'<|assistant|>').encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=60)
+        if result.returncode==3:
+            turns=turns[2:]
+            continue
+        result.check_returncode()
+        text=result.stdout.decode(errors='replace')
+        if '<think>' in text and '</think>' not in text: break
+        reply=text.split('</think>')[-1].strip()
+        if reply: return reply
+        break
+    raise ValueError()
+
+def box(vertical=False,spacing=0):
+    return G.Box(orientation=G.Orientation.VERTICAL if vertical else G.Orientation.HORIZONTAL,spacing=spacing)
+def put(parent,w,expand=False,name=None):
+    if name: w.set_name(name)
+    parent.pack_start(w,expand,True,0)
+    return w
+def label(t):
+    return G.Label(label=t,xalign=0)
+def logo(w):
+    return G.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(str(root/'kestane.png'),w,-1,True))
+def button(text,fn,tip=None):
+    b=G.Button(label=text)
+    b.connect('clicked',lambda _:fn())
+    if tip:b.set_tooltip_text(tip)
+    return b
+def icon(sym,fn,tip):
+    b=button('',fn,tip)
+    b.set_image(G.Image.new_from_icon_name(sym+'-symbolic',G.IconSize.BUTTON))
+    b.set_always_show_image(True)
+    return b
+def clear(w):
+    for c in w.get_children():c.destroy()
+
+class Chat(G.ApplicationWindow):
+    def __init__(self,app):
+        super().__init__(application=app,title='Kestane')
+        self.set_default_size(1070,720)
+        self.set_icon_from_file(str(root/'kestane.png'))
+        css=G.CssProvider()
+        css.load_from_path(str(root/'style.css'))
+        G.StyleContext.add_provider_for_screen(self.get_screen(),css,G.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        data=json.loads(store.read_text()) if store.exists() else {}
+        self.chats=data.get('chats',[])
+        self.active=[]
+        self.busy=False
+        self.ready=False
+        self.path=None
+        main=box()
+        self.add(main)
+        self.side=put(main,box(True,10),False,'side')
+        self.side.set_size_request(214,-1)
+        brand=put(self.side,box(False,9),False,'brand')
+        put(brand,logo(40))
+        put(brand,label('Kestane'))
+        self.new=put(self.side,button('+   Yeni sohbet',lambda:self.open([])),False,'new')
+        put(self.side,label('GEÇMİŞ'),False,'heading')
+        ss=put(self.side,G.ScrolledWindow(),True)
+        ss.set_policy(G.PolicyType.NEVER,G.PolicyType.AUTOMATIC)
+        self.history=box(True,4)
+        ss.add(self.history)
+        put(self.side,label('⌂   Bu cihazda saklanır'),False,'note')
+        right=put(main,box(True),True)
+        bar=put(right,box(False,8),False,'bar')
+        put(bar,icon('open-menu',lambda:self.side.set_visible(not self.side.get_visible()),'Kenar çubuğu'))
+        put(bar,label('Kestane 74M'),False,'title')
+        self.choice=put(bar,G.ComboBoxText())
+        for m in models:self.choice.append(m,m)
+        self.choice.set_active_id(data.get('model','Q8_0'))
+        put(bar,box(),True)
+        self.state=put(bar,label(''),False,'state')
+        self.delete=put(bar,icon('user-trash',self.erase,'Sohbeti sil'))
+        self.stack=put(right,G.Stack(),True)
+        welcome=box(True,14)
+        welcome.set_valign(G.Align.CENTER)
+        welcome.set_halign(G.Align.CENTER)
+        self.stack.add_named(welcome,'home')
+        put(welcome,logo(132))
+        put(welcome,G.Label(label='Ne konuşalım?'),False,'hero')
+        chips=put(welcome,box(False,8),False,'chips')
+        chips.set_halign(G.Align.CENTER)
+        for text in ['Selam!','Biraz yoruldum.','Bugün nasılsın?']:
+            put(chips,button(text,lambda t=text:self.fill(t)))
+        scroll=G.ScrolledWindow()
+        self.stack.add_named(scroll,'chat')
+        scroll.set_policy(G.PolicyType.NEVER,G.PolicyType.AUTOMATIC)
+        self.feed=box(True,18)
+        self.feed.set_name('feed')
+        scroll.add(self.feed)
+        adj=scroll.get_vadjustment()
+        adj.connect('changed',lambda a:a.set_value(a.get_upper()-a.get_page_size()))
+        self.progress=put(right,G.ProgressBar(),False,'progress')
+        self.retry=put(right,button('Tekrar dene',self.load))
+        inputrow=put(right,box(False,8),False,'composer')
+        overlay=put(inputrow,G.Overlay(),True)
+        self.entry=G.Entry(max_length=1000)
+        overlay.add(self.entry)
+        hint=label('Mesajını yaz…')
+        hint.set_name('hint')
+        overlay.add_overlay(hint)
+        overlay.set_overlay_pass_through(hint,True)
+        self.entry.connect('changed',lambda e:hint.set_visible(not e.get_text()))
+        self.entry.connect('activate',lambda _:self.send())
+        self.submit=put(inputrow,icon('go-up',self.send,'Gönder  ·  Enter'),False,'send')
+        put(right,G.Label(label='Yerel sohbet   ·   Yanıtlar hatalı olabilir.'),False,'foot')
+        self.show_all()
+        self.open([])
+        self.choice.connect('changed',lambda _:self.load())
+        self.load()
+
+    def save(self):
+        temp=store.with_suffix('.tmp')
+        temp.write_text(json.dumps(dict(chats=self.chats,model=self.choice.get_active_id()),ensure_ascii=False))
+        temp.replace(store)
+    def open(self,chat):
+        if self.busy:return
+        self.entry.set_text('')
+        self.active=chat
+        self.stack.set_visible_child_name('chat' if chat else 'home')
+        clear(self.feed)
+        for i,t in enumerate(chat):self.message(t,i%2==0)
+        self.refresh()
+        self.entry.grab_focus()
+    def refresh(self):
+        clear(self.history)
+        if not self.chats:put(self.history,label('Henüz sohbet yok'),False,'note')
+        for chat in self.chats:
+            b=put(self.history,button(chat[0],lambda c=chat:self.open(c)),False,'current' if chat is self.active else 'past')
+            b.get_child().set_xalign(0)
+            b.get_child().set_ellipsize(3)
+            b.get_child().set_max_width_chars(18)
+        self.history.show_all()
+        self.delete.set_visible(bool(self.active))
+    def erase(self):
+        if self.busy or not self.active:return
+        d=G.MessageDialog(transient_for=self,modal=True,text='Bu sohbet silinsin mi?')
+        d.add_button('Vazgeç',0);d.add_button('Sil',1)
+        ok=d.run()==1
+        d.destroy()
+        if ok:
+            self.chats=[c for c in self.chats if c is not self.active]
+            self.open([]);self.save()
+    def fill(self,t):
+        self.entry.set_text(t);self.entry.grab_focus();self.entry.set_position(-1)
+    def message(self,t,user):
+        row=put(self.feed,box(False,10))
+        row.set_halign(G.Align.END if user else G.Align.START)
+        if not user:put(row,logo(34)).set_valign(G.Align.START)
+        l=put(row,label(t),False,'me' if user else 'reply')
+        l.set_selectable(True);l.set_line_wrap(True);l.set_line_wrap_mode(2)
+        l.set_max_width_chars(48);row.show_all()
+    def lock(self,value):
+        self.busy=value
+        for w in [self.new,self.delete,self.history,self.choice]:
+            w.set_sensitive(not value)
+        self.submit.set_sensitive(not value and self.ready)
+    def load(self):
+        name=self.choice.get_active_id()
+        self.ready=False;self.lock(True)
+        self.retry.hide();self.progress.set_fraction(0);self.progress.show()
+        self.state.set_text('Model kontrol ediliyor…')
+        def progress(v):
+            self.progress.set_fraction(v)
+            self.state.set_text(f'İndiriliyor  %{int(v*100)}')
+        def finish(p):
+            self.path=p;self.ready=bool(p);self.lock(False)
+            self.state.set_text('●  Yerel' if p else 'İndirme başarısız')
+            self.progress.hide();self.retry.set_visible(not p)
+            if p:self.save()
+        def work():
+            try:p=fetch(name,lambda v:GLib.idle_add(progress,v))
+            except (OSError,ValueError):p=None
+            GLib.idle_add(finish,p)
+        threading.Thread(target=work,daemon=True).start()
+    def send(self):
+        text=self.entry.get_text().strip()
+        if self.busy or not self.ready or not text:return
+        self.lock(True);self.entry.set_text('')
+        self.stack.set_visible_child_name('chat')
+        self.message(text,True);self.state.set_text('Yanıt yazılıyor…')
+        def finish(answer):
+            self.lock(False)
+            if not answer:
+                self.open(self.active);self.fill(text)
+                self.state.set_text('Yanıt alınamadı. Daha kısa yazın.')
+                return
+            self.active.extend([text,answer])
+            self.chats=[self.active]+[c for c in self.chats if c is not self.active]
+            self.message(answer,False);self.refresh();self.save()
+            self.state.set_text('●  Yerel')
+            self.entry.grab_focus()
+        def work():
+            try:answer=infer(self.path,self.active+[text])
+            except (ValueError,OSError,subprocess.SubprocessError):answer=None
+            GLib.idle_add(finish,answer)
+        threading.Thread(target=work,daemon=True).start()
+if __name__=='__main__':
+    app=G.Application(application_id='io.fuwia.Kestane')
+    app.connect('activate',lambda a:(a.get_active_window() or Chat(a)).present())
+    sys.exit(app.run(sys.argv))

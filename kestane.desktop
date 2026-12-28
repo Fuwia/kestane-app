@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Kestane
+Comment=Yerel Türkçe sohbet
+Exec=/usr/lib/kestane/kestane
+Icon=kestane
+Type=Application
+Categories=Utility;
+Terminal=false
+StartupWMClass=Kestane
